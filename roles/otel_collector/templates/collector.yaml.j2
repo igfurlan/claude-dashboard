@@ -159,6 +159,17 @@ spec:
       # honorLabels keeps those intact instead of letting the scrape overwrite
       # them with the collector pod's own identity.
       honorLabels: true
+      # The collector's pod identity must not be part of a series' identity.
+      # `instance` and `pod` carry the collector pod's IP and name, so any
+      # restart -- a config change, a reschedule, an image bump -- forks every
+      # series in two. The old one stops, a new one starts at the session's
+      # current cumulative value, and every aggregation across the restart then
+      # counts the same tokens twice. Dropping them makes a series identified
+      # purely by what Claude Code reported, which is what the dashboard's
+      # sum()/increase() queries assume.
+      metricRelabelings:
+        - action: labeldrop
+          regex: (instance|pod)
 {% endif %}
 {% if claude_otel_networkpolicy_enabled | bool %}
 ---
