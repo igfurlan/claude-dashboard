@@ -1,0 +1,24 @@
+# Real inventory: keeps hostnames, IPs and usernames out of git.
+inventory/hosts.yml
+
+# Local Claude Code / tooling state (contains absolute paths and host addresses)
+.claude/
+
+# Local variable overrides
+group_vars/local.yml
+*.local.yml
+
+# Vault
+vault-password*
+*.vault
+
+# Ansible runtime
+*.retry
+.ansible/
+fetched/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

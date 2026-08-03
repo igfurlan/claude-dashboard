@@ -1,0 +1,36 @@
+---
+# =============================================================================
+# Copy to inventory/hosts.yml and edit.
+#
+#   cp inventory/hosts.yml.example inventory/hosts.yml
+#
+# `inventory/hosts.yml` is gitignored so your real hostnames and addresses stay
+# out of version control.
+# =============================================================================
+
+claude_dashboard:
+  hosts:
+
+    # -------------------------------------------------------------------------
+    # Case 1 - the cluster and Claude Code are on THIS machine (most common for
+    # a homelab / single-node setup). Nothing is done over SSH.
+    # -------------------------------------------------------------------------
+    localhost:
+      ansible_connection: local
+      # The address Claude Code will send OTLP to. For a local single-node
+      # cluster this must be an address the node actually listens on -- not
+      # 127.0.0.1 unless the cluster is truly loopback-only.
+      ansible_host: 192.0.2.10
+
+    # -------------------------------------------------------------------------
+    # Case 2 - a remote workstation or jump host that holds the kubeconfig.
+    # -------------------------------------------------------------------------
+    # workstation.example.com:
+    #   ansible_user: youruser
+    #   ansible_host: 192.0.2.20
+
+  vars:
+    # Per-host overrides go here; anything not set falls back to group_vars/all.yml.
+    # claude_otel_namespace: monitoring
+    # claude_otel_ingest_service_type: LoadBalancer
+    # claude_otel_endpoint: http://otel.internal.example.com:4317

@@ -1,0 +1,111 @@
+---
+- name: Define the common label set
+  ansible.builtin.set_fact:
+    _otel_labels:
+      app.kubernetes.io/name: "{{ claude_otel_name }}"
+      app.kubernetes.io/component: otel-collector
+      app.kubernetes.io/part-of: claude-code-telemetry
+      app.kubernetes.io/managed-by: ansible
+
+- name: Create a working directory for rendered manifests
+  ansible.builtin.tempfile:
+    state: directory
+    suffix: claude-otel
+  register: _workdir
+  changed_when: false
+
+- name: Manage the ingest auth secret
+  when: claude_otel_auth_enabled | bool
+  no_log: true
+  block:
+    - name: Apply the bearer-token secret
+      ansible.builtin.command:
+        cmd: "{{ kubectl }} apply --server-side --force-conflicts -f -"
+        stdin: |
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: {{ claude_otel_name }}-auth
+            namespace: {{ claude_otel_namespace }}
+          type: Opaque
+          stringData:
+            token: {{ claude_otel_auth_token }}
+      register: _secret_apply
+      changed_when: "'unchanged' not in _secret_apply.stdout"
+
+# Rendered separately so the Deployment's checksum annotation covers the
+# collector config alone -- unrelated manifest edits then do not restart it.
+- name: Render the collector configuration
+  ansible.builtin.set_fact:
+    _collector_config: "{{ lookup('ansible.builtin.template', 'otel-config.yaml.j2') }}"
+
+- name: Checksum the collector configuration
+  ansible.builtin.set_fact:
+    _config_checksum: "{{ _collector_config | hash('sha1') }}"
+
+- name: Render the manifests
+  ansible.builtin.template:
+    src: collector.yaml.j2
+    dest: "{{ _workdir.path }}/collector.yaml"
+    mode: "0600"
+  changed_when: false
+
+# `kubectl apply --server-side` prints "serverside-applied" whether or not
+# anything moved, so its output cannot drive changed_when. `kubectl diff` can:
+# rc 0 means the live state already matches, rc 1 means it differs (including
+# objects that do not exist yet). Anything above 1 is a genuine error, which we
+# report as changed rather than silently swallowing.
+- name: Detect drift against the live cluster state
+  ansible.builtin.command: "{{ kubectl }} diff -f {{ _workdir.path }}/collector.yaml"
+  register: _diff
+  changed_when: false
+  failed_when: false
+
+- name: Apply the manifests
+  ansible.builtin.command: "{{ kubectl }} apply --server-side --force-conflicts -f {{ _workdir.path }}/collector.yaml"
+  register: _apply
+  changed_when: _diff.rc != 0
+
+- name: Show what changed
+  ansible.builtin.debug:
+    var: _apply.stdout_lines
+  when: _diff.rc != 0
+
+- name: Wait for the collector to become available
+  ansible.builtin.command: >-
+    {{ kubectl }} rollout status deployment/{{ claude_otel_name }}
+    -n {{ claude_otel_namespace }} --timeout=180s
+  register: _rollout
+  changed_when: false
+
+- name: Remove the working directory
+  ansible.builtin.file:
+    path: "{{ _workdir.path }}"
+    state: absent
+  changed_when: false
+
+# ---------------------------------------------------------------------------
+# Verify the collector is actually exporting in Prometheus format
+# ---------------------------------------------------------------------------
+
+- name: Confirm the collector's /metrics endpoint answers
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail;
+      {{ kubectl }} run claude-otel-check-{{ 999999 | random }}
+      -n {{ claude_otel_namespace }} --rm -i --restart=Never
+      --image=curlimages/curl:8.11.1 --quiet --
+      curl -sf --max-time 10
+      http://{{ claude_otel_name }}.{{ claude_otel_namespace }}.svc:8889/metrics
+      | head -5
+    executable: /bin/bash
+  register: _metrics_probe
+  changed_when: false
+  failed_when: false
+
+- name: Report the /metrics probe
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'Collector /metrics is serving.'
+         if _metrics_probe.rc == 0
+         else 'Could not reach /metrics from inside the cluster (rc=' ~ _metrics_probe.rc ~ '). The collector may still be starting; re-check with: kubectl -n ' ~ claude_otel_namespace ~ ' logs deploy/' ~ claude_otel_name }}

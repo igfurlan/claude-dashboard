@@ -1,0 +1,140 @@
+---
+# Fail fast, with an actionable message, before touching the cluster.
+
+- name: Locate kubectl
+  ansible.builtin.command: which kubectl
+  register: _kubectl_bin
+  changed_when: false
+  failed_when: _kubectl_bin.rc != 0
+
+- name: Build the kubectl invocation used by every subsequent task
+  ansible.builtin.set_fact:
+    kubectl: >-
+      {{ _kubectl_bin.stdout | trim }}
+      --kubeconfig={{ claude_kubeconfig }}
+      {{ '--context=' ~ claude_kubecontext if claude_kubecontext else '' }}
+
+- name: Verify the kubeconfig exists
+  ansible.builtin.stat:
+    path: "{{ claude_kubeconfig }}"
+  register: _kubeconfig
+  failed_when: not _kubeconfig.stat.exists
+
+- name: Verify the cluster is reachable
+  ansible.builtin.command: "{{ kubectl }} version -o json"
+  register: _k8s_version
+  changed_when: false
+
+- name: Report the server version
+  ansible.builtin.debug:
+    msg: "Kubernetes server: {{ (_k8s_version.stdout | from_json).serverVersion.gitVersion }}"
+
+- name: Verify the target namespace exists
+  ansible.builtin.command: "{{ kubectl }} get namespace {{ claude_otel_namespace }} -o name"
+  register: _ns
+  changed_when: false
+  failed_when: false
+
+- name: Create the target namespace when missing
+  ansible.builtin.command: "{{ kubectl }} create namespace {{ claude_otel_namespace }}"
+  when: _ns.rc != 0
+  changed_when: true
+
+# ---------------------------------------------------------------------------
+# Prometheus Operator
+# ---------------------------------------------------------------------------
+
+- name: Check for the ServiceMonitor CRD
+  ansible.builtin.command: "{{ kubectl }} get crd servicemonitors.monitoring.coreos.com -o name"
+  register: _sm_crd
+  changed_when: false
+  failed_when: false
+
+- name: Require the ServiceMonitor CRD when ServiceMonitor support is enabled
+  ansible.builtin.assert:
+    that: _sm_crd.rc == 0
+    fail_msg: >-
+      claude_servicemonitor_enabled is true but the ServiceMonitor CRD was not
+      found. Install the Prometheus Operator (kube-prometheus-stack), or set
+      claude_servicemonitor_enabled=false and add a scrape job pointing at
+      {{ claude_otel_name }}.{{ claude_otel_namespace }}.svc:8889 yourself.
+  when: claude_servicemonitor_enabled | bool
+
+- name: Read the Prometheus serviceMonitor selectors
+  ansible.builtin.command: >-
+    {{ kubectl }} get prometheus -A
+    -o jsonpath={range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{"|"}{.spec.serviceMonitorSelector}{"|"}{.spec.serviceMonitorNamespaceSelector}{"\n"}{end}
+  register: _prom_selectors
+  changed_when: false
+  failed_when: false
+  when: claude_servicemonitor_enabled | bool
+
+- name: Warn when Prometheus may not select this ServiceMonitor
+  ansible.builtin.debug:
+    msg: >-
+      Prometheus selectors: {{ _prom_selectors.stdout | trim | default('none found', true) }}
+      -- if serviceMonitorSelector is non-empty, mirror its matchLabels into
+      claude_servicemonitor_labels, and if serviceMonitorNamespaceSelector is
+      absent the ServiceMonitor must live in the Prometheus' own namespace.
+  when:
+    - claude_servicemonitor_enabled | bool
+    - claude_servicemonitor_labels | length == 0
+    - "'|{}|' not in (_prom_selectors.stdout | default(''))"
+
+# ---------------------------------------------------------------------------
+# Grafana dashboard sidecar
+# ---------------------------------------------------------------------------
+
+- name: Look for a Grafana dashboard sidecar
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail;
+      {{ kubectl }} get deploy -A
+      -o jsonpath='{range .items[*]}{range .spec.template.spec.containers[*]}{.name}{"\n"}{end}{end}'
+      | grep -c 'sc-dashboard'
+    executable: /bin/bash
+  register: _grafana_sidecar
+  changed_when: false
+  failed_when: false
+  when: claude_dashboard_enabled | bool
+
+- name: Warn when no Grafana dashboard sidecar was found
+  ansible.builtin.debug:
+    msg: >-
+      No '*-sc-dashboard' container found. The dashboard ConfigMap will still be
+      created, but nothing will import it. Either enable the Grafana sidecar
+      (grafana.sidecar.dashboards.enabled=true) or import dashboard
+      {{ claude_dashboard_gnet_id }} from grafana.com by hand.
+  when:
+    - claude_dashboard_enabled | bool
+    - (_grafana_sidecar.stdout | default('0') | trim | int) == 0
+
+# ---------------------------------------------------------------------------
+# Resolve the endpoint Claude Code will publish to
+# ---------------------------------------------------------------------------
+
+- name: Determine the OTLP port to advertise
+  ansible.builtin.set_fact:
+    _otlp_port: >-
+      {{ (claude_otel_nodeport_grpc if claude_client_protocol == 'grpc' else claude_otel_nodeport_http)
+         if claude_otel_ingest_service_type == 'NodePort'
+         else (4317 if claude_client_protocol == 'grpc' else 4318) }}
+
+- name: Resolve the OTLP endpoint advertised to Claude Code
+  ansible.builtin.set_fact:
+    claude_otel_endpoint_resolved: >-
+      {{ claude_otel_endpoint
+         | default('http://' ~ (ansible_host | default(inventory_hostname)) ~ ':' ~ (_otlp_port | trim), true) }}
+
+- name: Validate the selected protocol
+  ansible.builtin.assert:
+    that: claude_client_protocol in ['grpc', 'http/protobuf', 'http/json']
+    fail_msg: "claude_client_protocol must be one of: grpc, http/protobuf, http/json"
+
+- name: Require a token when endpoint auth is enabled
+  ansible.builtin.assert:
+    that: claude_otel_auth_token | length > 0
+    fail_msg: >-
+      claude_otel_auth_enabled is true but claude_otel_auth_token is empty.
+      Pass it with -e claude_otel_auth_token=... or store it in ansible-vault.
+  when: claude_otel_auth_enabled | bool

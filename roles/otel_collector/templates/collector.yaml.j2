@@ -1,0 +1,195 @@
+---
+# Rendered by Ansible - do not edit in-cluster, changes will be reverted.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ claude_otel_name }}
+  namespace: {{ claude_otel_namespace }}
+  labels:
+{{ _otel_labels | to_nice_yaml(indent=2) | indent(4, first=True) }}
+data:
+  config.yaml: |
+{{ _collector_config | indent(4, first=True) }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ claude_otel_name }}
+  namespace: {{ claude_otel_namespace }}
+  labels:
+{{ _otel_labels | to_nice_yaml(indent=2) | indent(4, first=True) }}
+spec:
+  replicas: {{ claude_otel_replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ claude_otel_name }}
+  template:
+    metadata:
+      labels:
+{{ _otel_labels | to_nice_yaml(indent=2) | indent(8, first=True) }}
+      annotations:
+        # Forces a rollout whenever the collector config changes.
+        checksum/config: "{{ _config_checksum }}"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: collector
+          image: "{{ claude_otel_image }}"
+          imagePullPolicy: IfNotPresent
+          args: ["--config=/conf/config.yaml"]
+{% if claude_otel_auth_enabled | bool %}
+          env:
+            - name: OTEL_INGEST_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ claude_otel_name }}-auth
+                  key: token
+{% endif %}
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+            - name: otlp-http
+              containerPort: 4318
+            - name: metrics
+              containerPort: 8889
+            - name: health
+              containerPort: 13133
+          livenessProbe:
+            httpGet:
+              path: /
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+{{ claude_otel_resources | to_nice_yaml(indent=2) | indent(12, first=True) }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /conf
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ claude_otel_name }}
+---
+# Scrape target. Kept separate from the ingest Service so that exposing OTLP
+# via NodePort/LoadBalancer does not also expose the metrics port.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ claude_otel_name }}
+  namespace: {{ claude_otel_namespace }}
+  labels:
+{{ _otel_labels | to_nice_yaml(indent=2) | indent(4, first=True) }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: {{ claude_otel_name }}
+  ports:
+    - name: metrics
+      port: 8889
+      targetPort: metrics
+    - name: health
+      port: 13133
+      targetPort: health
+---
+# OTLP ingest. This is what Claude Code talks to.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ claude_otel_name }}-ingest
+  namespace: {{ claude_otel_namespace }}
+  labels:
+{{ _otel_labels | to_nice_yaml(indent=2) | indent(4, first=True) }}
+spec:
+  type: {{ claude_otel_ingest_service_type }}
+  selector:
+    app.kubernetes.io/name: {{ claude_otel_name }}
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc
+      protocol: TCP
+{% if claude_otel_ingest_service_type == 'NodePort' %}
+      nodePort: {{ claude_otel_nodeport_grpc }}
+{% endif %}
+    - name: otlp-http
+      port: 4318
+      targetPort: otlp-http
+      protocol: TCP
+{% if claude_otel_ingest_service_type == 'NodePort' %}
+      nodePort: {{ claude_otel_nodeport_http }}
+{% endif %}
+{% if claude_servicemonitor_enabled | bool %}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ claude_otel_name }}
+  namespace: {{ claude_otel_namespace }}
+  labels:
+{{ (_otel_labels | combine(claude_servicemonitor_labels)) | to_nice_yaml(indent=2) | indent(4, first=True) }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ claude_otel_name }}
+  namespaceSelector:
+    matchNames: ["{{ claude_otel_namespace }}"]
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ claude_servicemonitor_interval }}
+      # Claude Code already labels each series with session/user/organization.
+      # honorLabels keeps those intact instead of letting the scrape overwrite
+      # them with the collector pod's own identity.
+      honorLabels: true
+{% endif %}
+{% if claude_otel_networkpolicy_enabled | bool %}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ claude_otel_name }}
+  namespace: {{ claude_otel_namespace }}
+  labels:
+{{ _otel_labels | to_nice_yaml(indent=2) | indent(4, first=True) }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ claude_otel_name }}
+  policyTypes: [Ingress]
+  ingress:
+    # OTLP ingest, restricted to the configured CIDRs.
+    - from:
+{% for cidr in claude_otel_allowed_cidrs %}
+        - ipBlock:
+            cidr: {{ cidr }}
+{% endfor %}
+      ports:
+        - port: 4317
+          protocol: TCP
+        - port: 4318
+          protocol: TCP
+    # Prometheus scrape and kubelet probes, from anywhere in the cluster.
+    - ports:
+        - port: 8889
+          protocol: TCP
+        - port: 13133
+          protocol: TCP
+{% endif %}

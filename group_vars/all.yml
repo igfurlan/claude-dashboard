@@ -1,0 +1,141 @@
+---
+# =============================================================================
+# claude-code-grafana-dashboard — main configuration
+# =============================================================================
+# Everything you are likely to change lives in this file.
+# Per-host overrides belong in inventory/hosts.yml.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Kubernetes target
+# -----------------------------------------------------------------------------
+# Namespace the OTel collector is deployed into. Using the same namespace as
+# your kube-prometheus-stack is the simplest option, but any namespace works
+# as long as Prometheus is allowed to select ServiceMonitors there.
+claude_otel_namespace: monitoring
+
+# Name prefix for every object this playbook creates.
+claude_otel_name: claude-code-otel
+
+# Kubeconfig used to talk to the cluster. Resolved on the target host.
+claude_kubeconfig: "{{ ansible_facts['env']['HOME'] }}/.kube/config"
+# Set to a context name to pin one, or leave null for the current context.
+claude_kubecontext: null
+
+# -----------------------------------------------------------------------------
+# OpenTelemetry collector
+# -----------------------------------------------------------------------------
+claude_otel_image: "otel/opentelemetry-collector-contrib:0.157.0"
+claude_otel_replicas: 1
+
+claude_otel_resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+# How long the collector keeps a series in memory after it stops being updated.
+# Claude Code emits cumulative counters per session; a longer expiry keeps a
+# finished session's totals scrapeable so `increase()` over a wide window is
+# not truncated. Too long inflates collector memory on a busy multi-user setup.
+claude_otel_metric_expiration: 60m
+
+# -----------------------------------------------------------------------------
+# How Claude Code reaches the collector
+# -----------------------------------------------------------------------------
+# NodePort      - works everywhere, no ingress needed. Good default.
+# LoadBalancer  - use if you have MetalLB / Cilium LB-IPAM and want a stable IP.
+# ClusterIP     - only if Claude Code runs inside the cluster.
+claude_otel_ingest_service_type: NodePort
+
+# Only used when service type is NodePort. Must be inside the cluster's
+# --service-node-port-range (default 30000-32767).
+claude_otel_nodeport_grpc: 30317
+claude_otel_nodeport_http: 30318
+
+# Host:port that Claude Code clients will send OTLP to.
+# Leave null to auto-derive from the service type and the target host address.
+# Override when the node is reached via a different name/IP than the inventory
+# address (NAT, split DNS, VPN, ...).
+claude_otel_endpoint: null
+
+# -----------------------------------------------------------------------------
+# Optional: bearer-token auth on the OTLP endpoint
+# -----------------------------------------------------------------------------
+# The collector's ingest port has NO authentication by default. That is fine on
+# a trusted LAN. If the endpoint is reachable from anywhere less trusted, set
+# this to true and supply a token (e.g. via ansible-vault or -e on the CLI).
+claude_otel_auth_enabled: false
+claude_otel_auth_token: ""
+
+# Restrict which pods/CIDRs may reach the ingest port. Requires a CNI that
+# enforces NetworkPolicy (Cilium, Calico, ...).
+claude_otel_networkpolicy_enabled: false
+claude_otel_allowed_cidrs:
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+
+# -----------------------------------------------------------------------------
+# Prometheus scrape (ServiceMonitor)
+# -----------------------------------------------------------------------------
+claude_servicemonitor_enabled: true
+claude_servicemonitor_interval: 30s
+# Extra labels required by your Prometheus' serviceMonitorSelector. Leave empty
+# if the selector is {} (matches everything), which is the kube-prometheus-stack
+# default. For a Helm release that sets `release: <name>`, add it here.
+claude_servicemonitor_labels: {}
+
+# -----------------------------------------------------------------------------
+# Grafana dashboard
+# -----------------------------------------------------------------------------
+claude_dashboard_enabled: true
+
+# grafana.com dashboard "Claude Code Metrics (Prometheus)".
+# https://grafana.com/grafana/dashboards/25255-claude-code-metrics-prometheus/
+claude_dashboard_gnet_id: 25255
+claude_dashboard_gnet_revision: 10
+
+claude_dashboard_uid: claude-code-metrics
+claude_dashboard_title: "Claude Code Metrics"
+# Grafana folder, via the sidecar's folder annotation. null = General.
+claude_dashboard_folder: null
+
+# The kube-prometheus-stack Grafana sidecar discovers dashboards by this label.
+# Verify with:
+#   kubectl -n <ns> get deploy <grafana> -o json \
+#     | jq '.spec.template.spec.containers[]|select(.name|test("sc-dashboard")).env'
+claude_dashboard_sidecar_label: grafana_dashboard
+claude_dashboard_sidecar_label_value: "1"
+
+# Namespace for the dashboard ConfigMap. Must be watched by the sidecar
+# (kube-prometheus-stack defaults to watching every namespace).
+claude_dashboard_namespace: "{{ claude_otel_namespace }}"
+
+# -----------------------------------------------------------------------------
+# Claude Code client configuration
+# -----------------------------------------------------------------------------
+# Writes the telemetry env block into the user's Claude Code settings.json.
+# Set false if you distribute settings by other means (managed settings, MDM).
+claude_client_configure: true
+claude_client_settings_path: "{{ ansible_facts['env']['HOME'] }}/.claude/settings.json"
+
+# grpc is the most efficient; use http/protobuf if something in the path only
+# speaks HTTP. The endpoint port is selected to match automatically.
+claude_client_protocol: grpc
+
+# Milliseconds between metric exports. 60000 is the Claude Code default.
+# Lower it to ~10000 while validating, then raise it back.
+claude_client_export_interval: 60000
+
+# Cardinality controls. session_id is what lets Prometheus tell one session's
+# cumulative counter from the next; keep it on unless series churn is a problem.
+claude_client_include_session_id: "true"
+claude_client_include_account_uuid: "true"
+claude_client_include_version: "false"
+claude_client_include_entrypoint: "false"
+
+# Ship logs/events to the collector as well as metrics. The bundled dashboard
+# only needs metrics, so this is off by default.
+claude_client_enable_logs: false

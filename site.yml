@@ -1,0 +1,49 @@
+---
+# =============================================================================
+# Claude Code -> OpenTelemetry -> Prometheus -> Grafana
+# =============================================================================
+# Deploys an OTLP collector into an existing kube-prometheus-stack cluster,
+# registers it for scraping, provisions the Grafana dashboard, and points the
+# local Claude Code install at the collector.
+#
+#   ansible-playbook -i inventory/hosts.yml site.yml
+#
+# Useful tags:
+#   --tags preflight   only run the environment checks
+#   --tags collector   only (re)deploy the OTel collector
+#   --tags dashboard   only (re)provision the Grafana dashboard
+#   --tags client      only rewrite the Claude Code settings.json
+# =============================================================================
+
+- name: Deploy Claude Code telemetry pipeline and Grafana dashboard
+  hosts: claude_dashboard
+  gather_facts: true
+
+  roles:
+    - role: preflight
+      tags: [preflight, always]
+
+    - role: otel_collector
+      tags: [collector]
+
+    - role: grafana_dashboard
+      tags: [dashboard]
+      when: claude_dashboard_enabled | bool
+
+    - role: claude_client
+      tags: [client]
+      when: claude_client_configure | bool
+
+  post_tasks:
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "OTLP endpoint for Claude Code : {{ claude_otel_endpoint_resolved }}"
+          - "Collector namespace           : {{ claude_otel_namespace }}"
+          - "Scraped by Prometheus         : {{ 'yes (ServiceMonitor)' if claude_servicemonitor_enabled else 'no - configure a scrape job manually' }}"
+          - "Grafana dashboard             : {{ claude_dashboard_title ~ ' (uid: ' ~ claude_dashboard_uid ~ ')' if claude_dashboard_enabled else 'skipped' }}"
+          - "Claude Code settings.json     : {{ claude_client_settings_path if claude_client_configure else 'not modified' }}"
+          - ""
+          - "Start a NEW Claude Code session, run a prompt, then wait one export"
+          - "interval ({{ (claude_client_export_interval | int / 1000) | round | int }}s) for the first data points to appear."
+      tags: [always]

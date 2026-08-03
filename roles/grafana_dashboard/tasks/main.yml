@@ -1,0 +1,104 @@
+---
+# Fetches the community dashboard from grafana.com, strips the import-wizard
+# metadata that breaks sidecar provisioning, and hands it to Grafana as a
+# labelled ConfigMap.
+
+- name: Create a working directory
+  ansible.builtin.tempfile:
+    state: directory
+    suffix: claude-dash
+  register: _dashdir
+  changed_when: false
+
+- name: Download the dashboard from grafana.com
+  ansible.builtin.get_url:
+    url: "https://grafana.com/api/dashboards/{{ claude_dashboard_gnet_id }}/revisions/{{ claude_dashboard_gnet_revision }}/download"
+    dest: "{{ _dashdir.path }}/dashboard.json"
+    mode: "0600"
+  register: _download
+  changed_when: false
+
+- name: Load the dashboard definition
+  ansible.builtin.set_fact:
+    _dashboard_raw: "{{ lookup('ansible.builtin.file', _dashdir.path ~ '/dashboard.json') | from_json }}"
+
+- name: Sanity-check that this is the expected dashboard
+  ansible.builtin.assert:
+    that:
+      - _dashboard_raw.panels | default([]) | length > 0
+      - "'claude_code' in (_dashboard_raw | to_json)"
+    fail_msg: >-
+      Dashboard {{ claude_dashboard_gnet_id }} rev {{ claude_dashboard_gnet_revision }}
+      does not look like a Claude Code dashboard. Check the id/revision.
+
+# `__inputs` and `__requires` belong to Grafana's interactive import wizard.
+# Left in place, the sidecar either refuses the file or provisions a dashboard
+# whose datasource never resolves. The dashboard already carries a
+# `DS_PROMETHEUS` datasource *template variable*, so once these are removed the
+# panels bind to the default Prometheus datasource with no UID hardcoded.
+#
+# `tags` is sorted because Jinja's `union` returns set-ordered output, which
+# reshuffles between runs and would make every apply look like a change.
+- name: Strip import-wizard metadata and pin identity
+  ansible.builtin.set_fact:
+    _dashboard: >-
+      {{ _dashboard_raw
+         | dict2items
+         | rejectattr('key', 'in', ['__inputs', '__requires', 'id'])
+         | items2dict
+         | combine({
+             'uid': claude_dashboard_uid,
+             'title': claude_dashboard_title,
+             'tags': (_dashboard_raw.tags | default([]) | union(['claude-code', 'ansible-managed']) | sort)
+           }) }}
+
+- name: Render the dashboard ConfigMap
+  ansible.builtin.copy:
+    dest: "{{ _dashdir.path }}/configmap.yaml"
+    mode: "0600"
+    content: |
+      ---
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: {{ claude_otel_name }}-dashboard
+        namespace: {{ claude_dashboard_namespace }}
+        labels:
+          {{ claude_dashboard_sidecar_label }}: "{{ claude_dashboard_sidecar_label_value }}"
+          app.kubernetes.io/part-of: claude-code-telemetry
+          app.kubernetes.io/managed-by: ansible
+      {% if claude_dashboard_folder %}
+        annotations:
+          {{ claude_dashboard_sidecar_label }}_folder: "{{ claude_dashboard_folder }}"
+      {% endif %}
+      data:
+        claude-code.json: |
+      {{ _dashboard | to_nice_json(indent=2) | indent(4, first=True) }}
+  changed_when: false
+
+# See the note in roles/otel_collector: server-side apply always reports
+# "serverside-applied", so drift has to be detected separately.
+- name: Detect drift against the live ConfigMap
+  ansible.builtin.command: "{{ kubectl }} diff -f {{ _dashdir.path }}/configmap.yaml"
+  register: _dash_diff
+  changed_when: false
+  failed_when: false
+
+- name: Apply the dashboard ConfigMap
+  ansible.builtin.command: "{{ kubectl }} apply --server-side --force-conflicts -f {{ _dashdir.path }}/configmap.yaml"
+  register: _dash_apply
+  changed_when: _dash_diff.rc != 0
+
+- name: Remove the working directory
+  ansible.builtin.file:
+    path: "{{ _dashdir.path }}"
+    state: absent
+  changed_when: false
+
+- name: Note how long provisioning takes
+  ansible.builtin.debug:
+    msg: >-
+      Dashboard ConfigMap applied. The Grafana sidecar picks it up within about
+      a minute; it will appear as "{{ claude_dashboard_title }}"
+      (uid {{ claude_dashboard_uid }}). Panels stay empty until Claude Code has
+      exported its first metrics.

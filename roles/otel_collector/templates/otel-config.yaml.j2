@@ -1,0 +1,70 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+{% if claude_otel_auth_enabled | bool %}
+        auth:
+          authenticator: bearertokenauth
+{% endif %}
+      http:
+        endpoint: 0.0.0.0:4318
+{% if claude_otel_auth_enabled | bool %}
+        auth:
+          authenticator: bearertokenauth
+{% endif %}
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+{% if claude_otel_auth_enabled | bool %}
+  bearertokenauth:
+    scheme: Bearer
+    token: ${env:OTEL_INGEST_TOKEN}
+{% endif %}
+
+processors:
+  # Guards the collector against OOM under a burst of sessions.
+  memory_limiter:
+    check_interval: 5s
+    limit_percentage: 80
+    spike_limit_percentage: 25
+  batch:
+    timeout: 10s
+    send_batch_size: 1024
+
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    # Claude Code carries user.email, organization.id, session.id and friends as
+    # *resource* attributes. Without this they collapse into a single
+    # `target_info` series and the dashboard's per-user / per-organization
+    # template variables have nothing to select.
+    resource_to_telemetry_conversion:
+      enabled: true
+    # Keeps a finished session's counters scrapeable for a while, so that
+    # increase() over a long window is not cut short.
+    metric_expiration: {{ claude_otel_metric_expiration }}
+{% if claude_client_enable_logs | bool %}
+  debug:
+    verbosity: basic
+{% endif %}
+
+service:
+  extensions: [health_check{{ ', bearertokenauth' if claude_otel_auth_enabled | bool else '' }}]
+  telemetry:
+    logs:
+      level: info
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [prometheus]
+{% if claude_client_enable_logs | bool %}
+    # Claude Code events are accepted so the client's OTLP log exporter does not
+    # error, then discarded. Swap `debug` for otlphttp/loki to retain them.
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug]
+{% endif %}

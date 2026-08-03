@@ -1,0 +1,84 @@
+---
+# Merges the telemetry settings into the user's Claude Code settings.json,
+# preserving anything already in the file.
+
+- name: Ensure the Claude Code config directory exists
+  ansible.builtin.file:
+    path: "{{ claude_client_settings_path | dirname }}"
+    state: directory
+    mode: "0755"
+
+- name: Check for an existing settings.json
+  ansible.builtin.stat:
+    path: "{{ claude_client_settings_path }}"
+  register: _settings_stat
+
+- name: Read the existing settings.json
+  ansible.builtin.slurp:
+    src: "{{ claude_client_settings_path }}"
+  register: _settings_raw
+  when: _settings_stat.stat.exists
+
+- name: Parse the existing settings.json
+  ansible.builtin.set_fact:
+    _settings_existing: >-
+      {{ (_settings_raw.content | b64decode | from_json)
+         if (_settings_stat.stat.exists and (_settings_raw.content | b64decode | trim | length) > 0)
+         else {} }}
+
+- name: Assemble the telemetry environment block
+  ansible.builtin.set_fact:
+    _telemetry_env: >-
+      {{
+        {
+          'CLAUDE_CODE_ENABLE_TELEMETRY': '1',
+          'OTEL_METRICS_EXPORTER': 'otlp',
+          'OTEL_EXPORTER_OTLP_PROTOCOL': claude_client_protocol,
+          'OTEL_EXPORTER_OTLP_ENDPOINT': claude_otel_endpoint_resolved,
+          'OTEL_METRIC_EXPORT_INTERVAL': claude_client_export_interval | string,
+          'OTEL_METRICS_INCLUDE_SESSION_ID': claude_client_include_session_id,
+          'OTEL_METRICS_INCLUDE_ACCOUNT_UUID': claude_client_include_account_uuid,
+          'OTEL_METRICS_INCLUDE_VERSION': claude_client_include_version,
+          'OTEL_METRICS_INCLUDE_ENTRYPOINT': claude_client_include_entrypoint,
+          'OTEL_METRICS_INCLUDE_RESOURCE_ATTRIBUTES': 'true',
+          'OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE': 'cumulative'
+        }
+        | combine({'OTEL_LOGS_EXPORTER': 'otlp'} if claude_client_enable_logs | bool else {})
+        | combine({'OTEL_EXPORTER_OTLP_HEADERS': 'Authorization=Bearer ' ~ claude_otel_auth_token}
+                  if claude_otel_auth_enabled | bool else {})
+      }}
+  no_log: "{{ claude_otel_auth_enabled | bool }}"
+
+- name: Merge the telemetry block into the existing settings
+  ansible.builtin.set_fact:
+    _settings_merged: >-
+      {{ _settings_existing
+         | combine({'env': (_settings_existing.env | default({})) | combine(_telemetry_env)}) }}
+  no_log: "{{ claude_otel_auth_enabled | bool }}"
+
+# Only taken when the file is genuinely about to change, so re-running the
+# playbook does not accumulate a backup per run.
+- name: Back up the existing settings.json
+  ansible.builtin.copy:
+    src: "{{ claude_client_settings_path }}"
+    dest: "{{ claude_client_settings_path }}.bak-{{ ansible_facts['date_time']['epoch'] }}"
+    remote_src: true
+    mode: "0600"
+  when:
+    - _settings_stat.stat.exists
+    - _settings_merged != _settings_existing
+
+- name: Write the merged settings.json
+  ansible.builtin.copy:
+    dest: "{{ claude_client_settings_path }}"
+    mode: "0600"
+    content: "{{ _settings_merged | to_nice_json(indent=2) }}\n"
+  no_log: "{{ claude_otel_auth_enabled | bool }}"
+
+- name: Explain what has to happen next
+  ansible.builtin.debug:
+    msg:
+      - "Telemetry written to {{ claude_client_settings_path }}."
+      - "Claude Code reads settings.json at startup, so ALREADY-RUNNING sessions"
+      - "will not export. Quit them and start a new one."
+      - "Endpoint: {{ claude_otel_endpoint_resolved }} ({{ claude_client_protocol }})"
