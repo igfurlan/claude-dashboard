@@ -64,9 +64,12 @@ $EDITOR inventory/hosts.yml     # ← choose the host, set its reachable address
 ansible-playbook site.yml
 ```
 
-Then **quit and restart Claude Code** — `settings.json` is only read at startup — run a
-prompt, and wait one export interval (60s by default). The dashboard appears in Grafana as
-*Claude Code Metrics*.
+Then run a prompt in Claude Code and wait one export interval (60s by default). The
+dashboard appears in Grafana as *Claude Code Metrics*.
+
+Sessions that were already open when the playbook ran have been observed picking the
+settings up without a restart, but that is not contractual. If a session is not exporting
+after a couple of intervals, quit it and start a new one.
 
 ### Choosing the host
 

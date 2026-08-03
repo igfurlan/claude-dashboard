@@ -79,6 +79,7 @@
   ansible.builtin.debug:
     msg:
       - "Telemetry written to {{ claude_client_settings_path }}."
-      - "Claude Code reads settings.json at startup, so ALREADY-RUNNING sessions"
-      - "will not export. Quit them and start a new one."
+      - "Run a prompt and wait one export interval ({{ claude_client_export_interval }}ms)."
+      - "If an ALREADY-RUNNING session still shows nothing after two intervals,"
+      - "quit it and start a new one."
       - "Endpoint: {{ claude_otel_endpoint_resolved }} ({{ claude_client_protocol }})"

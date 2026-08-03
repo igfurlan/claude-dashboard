@@ -39,7 +39,14 @@ claude_otel_resources:
 # Claude Code emits cumulative counters per session; a longer expiry keeps a
 # finished session's totals scrapeable so `increase()` over a wide window is
 # not truncated. Too long inflates collector memory on a busy multi-user setup.
-claude_otel_metric_expiration: 60m
+#
+# This has to outlive the dashboard's time range, not just the session. The
+# low-frequency counters -- commits, pull requests, lines of code, tool
+# decisions -- only move when Claude Code actually edits a file or commits. At
+# 60m their series were evicted an hour after the last edit, Prometheus marked
+# them stale, and the corresponding panels went blank even though the history
+# was still stored. 24h keeps a normal day's activity live on the endpoint.
+claude_otel_metric_expiration: 24h
 
 # -----------------------------------------------------------------------------
 # How Claude Code reaches the collector

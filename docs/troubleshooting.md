@@ -19,8 +19,16 @@ NAME=claude-code-otel
 
 ## 1. Is Claude Code exporting at all?
 
-**By far the most common cause of "no data": the session predates the config.** Claude Code
-reads `settings.json` at startup. Quit every running session and start a new one.
+**By far the most common cause of "no data": the session predates the config.** A session
+that was already open when the playbook ran may or may not pick the new `env` block up —
+both behaviours have been observed. If a session is not exporting after two export
+intervals, quit it and start a new one rather than debugging further.
+
+Note also that a counter only exists once the event that feeds it happens *while telemetry
+is live*. `commit_count`, `pull_request_count`, `lines_of_code_count` and
+`code_edit_tool_decision` count Claude Code's own actions — a `Write`/`Edit` tool call, a
+commit Claude makes. Git commands you type in your own shell are invisible to it, and those
+panels stay at zero until Claude itself edits or commits.
 
 Then confirm the settings actually landed:
 
@@ -107,11 +115,23 @@ jq -r '.env.OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE' ~/.claude/setting
 # must print: cumulative
 ```
 
-### Series vanish after a while
+### Series vanish after a while, and panels that had data go blank
 
-Expected. `claude_otel_metric_expiration` (default `60m`) evicts idle series from the
-collector's memory. Prometheus keeps the history; only the live endpoint drops them. Raise
-it if `increase()` over long windows looks truncated.
+`claude_otel_metric_expiration` (default `24h`) evicts idle series from the collector's
+memory. Prometheus keeps the history, but once the series stops being scraped it is marked
+stale, so `increase()` over the dashboard's range returns nothing and the panel empties.
+
+This bites the low-frequency counters hardest — `commit_count`, `pull_request_count`,
+`lines_of_code_count`, `code_edit_tool_decision` only advance when Claude Code edits a file
+or commits. With the old `60m` default they disappeared an hour after the last edit while
+token usage, which updates every turn, stayed put. Raise the value if your dashboard time
+range is longer than a day:
+
+```bash
+# confirm what the collector is still holding
+kubectl -n $NS run m-$RANDOM --rm -i --restart=Never --image=curlimages/curl:8.11.1 --quiet -- \
+  curl -s http://claude-code-otel.$NS.svc:8889/metrics | grep -oE '^claude_code_[a-z_]+' | sort -u
+```
 
 ## 3. Is Prometheus scraping the collector?
 
